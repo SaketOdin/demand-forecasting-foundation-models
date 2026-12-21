@@ -8,7 +8,7 @@ simulated **inventory cost**. The winning model is served with FastAPI and a bat
 artifacts, and watched by a realised-accuracy monitor. An optional endpoint explains a forecast in
 plain English for planners (template by default, Claude optional).
 
-Built with AI assistance (Claude).
+Designed and directed by Saket Gupta; code largely written with Claude (AI pair-programmer).
 
 ```mermaid
 flowchart LR
