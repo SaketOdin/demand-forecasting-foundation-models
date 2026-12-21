@@ -1,0 +1,13 @@
+.git
+.venv
+.dff*
+**/__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+*.parquet
+*.joblib
+*.tsf
+.env
+tests
+docs

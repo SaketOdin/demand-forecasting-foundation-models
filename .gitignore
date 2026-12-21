@@ -1,0 +1,19 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.env
+.coverage
+htmlcov/
+# generated data, downloaded datasets, model artifacts, reports, monitor logs (reproducible from a seed)
+/.dff/
+/.dff-*/
+*.parquet
+*.joblib
+*.tsf
+/forecasts/

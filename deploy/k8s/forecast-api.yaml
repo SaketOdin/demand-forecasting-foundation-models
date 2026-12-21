@@ -1,0 +1,102 @@
+# Forecast API on Kubernetes. The image ships a seeded demo artifact; in production mount a volume
+# (or sync from object storage) with <DFF_WORK_DIR>/data/panel.parquet and <DFF_WORK_DIR>/artifacts/.
+#
+# Note on monitoring state: the accuracy monitor appends to a JSONL file on the pod's volume, so each
+# replica sees only the forecasts it served. Point it at a shared store (a table behind the same
+# ForecastMonitor interface) before relying on /monitoring/accuracy with more than one replica.
+apiVersion: v1
+kind: Namespace
+metadata: { name: forecasting }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: forecast-api-config, namespace: forecasting }
+data:
+  DFF_ENV: prod
+  DFF_SERVE_MODEL: lightgbm
+  DFF_SERVE_VERSION: latest
+  DFF_MAX_HORIZON: "56"
+  DFF_LLM_PROVIDER: fake
+  DFF_MONITOR_WINDOW_DAYS: "14"
+---
+# ANTHROPIC_API_KEY (only if DFF_LLM_PROVIDER=claude) lives in `forecast-api-secrets`,
+# ideally synced from a secrets manager via External Secrets Operator.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: forecast-api, namespace: forecasting }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: forecast-api } }
+  template:
+    metadata:
+      labels: { app: forecast-api }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "8000", prometheus.io/path: /metrics }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001 }
+      containers:
+        - name: api
+          image: ghcr.io/saketodin/demand-forecasting-foundation-models:latest
+          ports: [{ containerPort: 8000 }]
+          envFrom:
+            - configMapRef: { name: forecast-api-config }
+            - secretRef: { name: forecast-api-secrets, optional: true }
+          env:
+            - { name: DFF_WORK_DIR, value: /data }
+            - { name: NUMBA_CACHE_DIR, value: /tmp/numba }
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits: { cpu: "2", memory: 1Gi }
+          startupProbe: { httpGet: { path: /healthz, port: 8000 }, periodSeconds: 5, failureThreshold: 30 }
+          readinessProbe: { httpGet: { path: /readyz, port: 8000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8000 }, periodSeconds: 10 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: forecast-api, namespace: forecasting }
+spec:
+  selector: { app: forecast-api }
+  ports: [{ port: 80, targetPort: 8000 }]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: forecast-api, namespace: forecasting }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: forecast-api }
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 65 } }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: forecast-api, namespace: forecasting }
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: forecast-api } }
+---
+# Nightly batch forecast for planners (writes CSV to the job's volume; swap for object storage).
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: batch-forecast, namespace: forecasting }
+spec:
+  schedule: "30 1 * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: OnFailure
+          securityContext: { runAsNonRoot: true, runAsUser: 10001 }
+          containers:
+            - name: batch
+              image: ghcr.io/saketodin/demand-forecasting-foundation-models:latest
+              command: ["dff", "forecast", "--horizon", "28", "--out", "/data/forecasts/batch.csv"]
+              envFrom: [{ configMapRef: { name: forecast-api-config } }]
+              env: [{ name: DFF_WORK_DIR, value: /data }]
