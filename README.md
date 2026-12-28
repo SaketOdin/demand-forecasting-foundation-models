@@ -8,6 +8,65 @@ simulated **inventory cost**. The winning model is served with FastAPI and a bat
 artifacts, and watched by a realised-accuracy monitor. An optional endpoint explains a forecast in
 plain English for planners (template by default, Claude optional).
 
+## Contents
+
+- [The problem](#the-problem)
+- [The solution](#the-solution)
+- [What is in the data](#what-is-in-the-data)
+- [Architecture](#architecture)
+- [High-level design](#high-level-design)
+- [Low-level design](#low-level-design)
+- [Design decisions](#design-decisions)
+- [Quickstart](#quickstart)
+- [Configuration](#configuration)
+- [Results (actual runs)](#results-actual-runs)
+- [Forecast narrative (optional Claude)](#forecast-narrative-optional-claude)
+- [CI](#ci)
+- [Run in a dev container](#run-in-a-dev-container)
+- [Deploy](#deploy)
+- [Honesty notes: what was and was not run](#honesty-notes-what-was-and-was-not-run)
+- [Glossary](#glossary)
+- [License](#license)
+
+## The problem
+
+A shop has to decide how much to order before it knows what will sell. Too much ties up money and is thrown away; too little loses sales.
+
+New "foundation models" for time series promise good forecasts with no training. Are they better than classic methods, or than a very simple rule? Comparisons are often unfair:
+
+- Future information leaks into the test.
+- One lucky period decides the winner.
+- Only an error percentage is reported, although the shop pays in money.
+
+## The solution
+
+Test five methods the way a planning team would:
+
+| Method | Idea |
+|---|---|
+| Seasonal naive | Same as last week. The bar every other method must beat |
+| AutoETS, AutoARIMA | Classic statistics, one model per product |
+| LightGBM | One machine-learning model for all products, with prices, promotions and holidays |
+| Chronos-Bolt | A ready-made foundation model, used without training |
+
+Forecast from several past dates using only what was known then, measure error **and** the cost of stock, and serve the trained model with accuracy monitoring. The outcome is in [Results](#results-actual-runs).
+
+## What is in the data
+
+**Synthetic (default, seeded, fully simulated).** 3 stores x 3 categories (grocery, personal care,
+electronics) x 5 SKUs = 45 daily series over two years (2024-01-01 to 2025-12-30), with trend,
+weekly and yearly seasonality, Indian holidays and Holi, a ten-day **Diwali shopping ramp**
+(electronics +120 %), promotions (10-35 % off, price elasticity, post-promo dip), permanent price
+changes, **stockouts that censor sales**, intermittent SKUs, **cold-start** SKUs launched 100-160
+days before the end, and an optional **structural break** (a store loses demand to a competitor).
+
+**Public: Monash "Car Parts"** (Zenodo record 4656021, CC BY 4.0; 2,674 intermittent monthly series,
+1998-2002). Downloaded by `dff download-public` (about 40 KB, no account) and never committed. The
+backtest uses a seeded sample of 300 series with at least 10 non-zero months. It has no prices,
+promotions or hierarchy, so revenue weighting becomes unit weighting there.
+
+## Architecture
+
 ```mermaid
 flowchart LR
   D[Synthetic retail panel<br/>or Monash Car Parts] --> B[Rolling-origin backtest<br/>refit per origin, leak guards]
@@ -23,19 +82,190 @@ flowchart LR
   R --> CLI[batch forecast CLI]
 ```
 
-## What is in the data
+## High-level design
 
-**Synthetic (default, seeded, fully simulated).** 3 stores x 3 categories (grocery, personal care,
-electronics) x 5 SKUs = 45 daily series over two years (2024-01-01 to 2025-12-30), with trend,
-weekly and yearly seasonality, Indian holidays and Holi, a ten-day **Diwali shopping ramp**
-(electronics +120 %), promotions (10-35 % off, price elasticity, post-promo dip), permanent price
-changes, **stockouts that censor sales**, intermittent SKUs, **cold-start** SKUs launched 100-160
-days before the end, and an optional **structural break** (a store loses demand to a competitor).
+### Main parts
 
-**Public: Monash "Car Parts"** (Zenodo record 4656021, CC BY 4.0; 2,674 intermittent monthly series,
-1998-2002). Downloaded by `dff download-public` (about 40 KB, no account) and never committed. The
-backtest uses a seeded sample of 300 series with at least 10 non-zero months. It has no prices,
-promotions or hierarchy, so revenue weighting becomes unit weighting there.
+| Part | What it is responsible for | Code |
+|---|---|---|
+| **Sales data** | Daily sales, prices and promotions. |  |
+| **Data table** | One row per product per day, with checks. | [`future_frame`](dff/data/schema.py) |
+| **Backtest** | Hides the future, forecasts it, then compares. | [`run_backtest`](dff/evaluation/backtest.py) |
+| **Models** | All models offer the same fit and predict. | [`make_model`](dff/models/__init__.py) |
+| **Scores** | Turns results into tables. | [`build_report`](dff/evaluation/report.py) |
+| **Stock cost** | Works out what the forecasts would cost a shop. | [`simulate`](dff/evaluation/inventory.py) |
+| **Model store** | Keeps each trained model as a version. | [`LocalArtifactStore`](dff/registry/artifacts.py) |
+| **Forecast service** | Loads the latest model and answers requests. | [`ForecastService`](dff/serving/service.py) |
+| **Monitor** | Compares old forecasts with real sales. | [`ForecastMonitor`](dff/monitoring/accuracy.py) |
+
+### Layers
+
+| Layer | Purpose | Where |
+|---|---|---|
+| Command line and workflows | Every job you can start | [`dff/cli.py`](dff/cli.py), [`dff/pipeline.py`](dff/pipeline.py) |
+| Data | Made-up data, public data and the calendar | [`dff/data`](dff/data) |
+| Models | Five ways to forecast, all used the same way | [`dff/models`](dff/models) |
+| Evaluation | Fair tests, scores and stock cost | [`dff/evaluation`](dff/evaluation) |
+| Serving | Web service and saved models | [`dff/serving`](dff/serving), [`dff/registry`](dff/registry) |
+| After release | Accuracy checks and plain explanations | [`dff/monitoring`](dff/monitoring), [`dff/llm`](dff/llm) |
+| Shared basics | Settings, interfaces and logs | [`config.py`](dff/config.py) [`container.py`](dff/container.py) [`ports.py`](dff/ports.py) [`observability.py`](dff/observability.py) |
+
+### Tech stack
+
+| Technology | Used for |
+|---|---|
+| Python + pandas | Handles the sales tables |
+| LightGBM | One trained model for all products |
+| Chronos-Bolt | Amazon's ready-made forecasting model |
+| statsforecast | Classic statistical models |
+| FastAPI | Serves forecasts over the web |
+| Claude (optional) | Explains a forecast in plain English |
+
+## Low-level design
+
+### Step by step: comparing the models
+
+1. The command loads or makes the sales table. [`cmd_backtest`](dff/cli.py)
+2. generate() makes two years of realistic sales with holidays and promotions. [`generate`](dff/data/synthetic.py)
+3. cutoffs() picks several past dates to forecast from. [`cutoffs`](dff/evaluation/backtest.py)
+4. For each date, only earlier rows are given to the model, and this is checked. [`_check_no_leak`](dff/evaluation/backtest.py)
+5. Each model learns and predicts, including a low and a high estimate. [`run_backtest`](dff/evaluation/backtest.py)
+6. Forecasts are compared with what really happened. [`block_metrics`](dff/evaluation/metrics.py)
+7. The stock cost of each model is worked out. [`simulate`](dff/evaluation/inventory.py)
+8. A gate fails the build if the model does not beat the simple rule. [`quality_gate`](dff/pipeline.py)
+
+### Step by step: asking for a forecast
+
+1. The trained model is saved as a new version. [`train_and_register`](dff/pipeline.py)
+2. At start-up the newest version is loaded. [`load_model`](dff/container.py)
+3. A request arrives with product, days and planned promotions. [`create_app.forecast`](dff/serving/api.py)
+4. The service builds the future rows and predicts. [`ForecastService.forecast`](dff/serving/service.py)
+5. The forecast is logged, so it can be checked later. [`ForecastMonitor.log_forecasts`](dff/monitoring/accuracy.py)
+6. When real sales arrive, the error is measured. [`ForecastMonitor.report`](dff/monitoring/accuracy.py)
+
+### One table for all data
+
+Every source becomes the same panel: one row per product and day (or month) with sales, price, promotion and calendar columns. Models see only this shape, and all have the same `fit` and `predict`.
+
+### Backtest without looking ahead
+
+```mermaid
+flowchart LR
+    subgraph Origin 1
+      A1[Known history] --> B1[Forecast 28 days]
+    end
+    subgraph Origin 2
+      A2[Longer history] --> B2[Forecast 28 days]
+    end
+    subgraph Origin 3
+      A3[Longest history] --> B3[Forecast 28 days]
+    end
+    B1 --> S[Compare with real sales]
+    B2 --> S
+    B3 --> S
+```
+
+`cutoffs()` steps back from the last date, and `_check_no_leak()` stops the run if a row after the cut-off reaches a model.
+
+### Forecasts are ranges
+
+Each model gives a low, middle and high value (quantiles 0.1, 0.5 and 0.9), because ordering for an average day leaves a shop empty on a busy one.
+
+### From forecast to money
+
+For each day: `holding cost = 0.05 x price x units left over` and `stock-out cost = 0.15 x price x units short`. The best stock level is the quantile `0.15 / (0.15 + 0.05) = 0.75`, so the simulation orders the 75th percentile, and also tries ordering the plain forecast.
+
+### Gate and monitoring
+
+- **Build gate:** LightGBM must beat seasonal naive by at least 5% on MASE, on a small fixed data set.
+- **In use:** each forecast is stored. When real sales arrive, the last 14 days are compared with the first 14. An alarm is raised if the error grew by more than 25%, or if the forecast is constantly too high or too low.
+
+### HTTP API
+
+`POST /forecast` · `POST /forecast/narrative` (plain-English explanation) · `POST /actuals` · `GET /monitoring/accuracy` · `GET /series` · `/healthz` `/readyz` `/metrics`
+
+## Design decisions
+
+- **Global LightGBM, direct multi-horizon** ([ADR 0001](docs/adr/0001-global-vs-local-models.md)).
+  One model across all SKUs; each row is an (origin, step) pair with the step `h` as a feature.
+  Direct rather than recursive: no error compounding, every step reads the promo/price plan at its
+  own date, and quantiles come straight out of quantile objectives. `log1p` target makes the model
+  scale-free, and because quantiles are equivariant under monotone transforms, `expm1` maps them back
+  exactly. Stockout days are removed from the labels (censored demand).
+- **Zero-shot foundation model as a benchmark** ([ADR 0002](docs/adr/0002-zero-shot-foundation-model.md)).
+  Chronos-Bolt tiny runs on CPU in seconds with no training, but it is univariate: no promo, price or
+  festival information. It is evaluated on equal terms and not served.
+- **Rolling-origin backtesting with leak guards** ([ADR 0003](docs/adr/0003-backtesting-design.md)).
+  Refit per origin on `ds <= cutoff`; the future frame carries only planned covariates; asserted per
+  fold and tested by scrambling all future targets.
+- **Probabilistic forecasts drive inventory** ([ADR 0004](docs/adr/0004-probabilistic-forecasts-and-inventory.md)).
+  Stock the critical-ratio quantile, score with weighted quantile loss and coverage, and report cost.
+- **Simple reconciliation, realised-error monitoring** ([ADR 0005](docs/adr/0005-hierarchy-and-monitoring.md)).
+- Hexagonal layout: ports in `dff/ports.py`, adapters in `dff/models`, `dff/registry`, `dff/llm`, one
+  composition root in `dff/container.py`; pydantic-settings, structlog, Prometheus. See
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/INTERVIEW_GUIDE.md](docs/INTERVIEW_GUIDE.md).
+
+## Quickstart
+
+```bash
+python -m venv .venv && source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
+# optional foundation model (CPU wheels):
+pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install -e ".[fm]"
+
+dff generate                                  # seeded synthetic panel -> .dff/data/panel.parquet
+dff gate                                      # the CI quality gate (seconds)
+dff backtest --models seasonal_naive ets lightgbm chronos_bolt --origins 3
+dff download-public && dff backtest --dataset public --models seasonal_naive ets lightgbm chronos_bolt
+dff reconcile                                 # hierarchy: base vs bottom-up vs MinT-WLS
+dff train                                     # LightGBM on the full panel -> .dff/artifacts/lightgbm/v0001
+dff forecast --horizon 28 --out .dff/forecasts/batch.csv   # batch forecasts for every SKU
+dff narrative S0/electronics/SKU00            # plain-English drivers (template writer)
+dff monitor-demo                              # accuracy monitor replayed over a structural break
+dff serve                                     # http://127.0.0.1:8000/docs
+```
+
+```bash
+curl -s localhost:8000/forecast -H 'content-type: application/json' -d '{
+  "series_id": "S0/electronics/SKU00", "horizon": 14, "quantiles": [0.1, 0.5, 0.9],
+  "plan": [{"ds": "2025-12-31", "promo": 1, "discount": 0.2}]}'
+```
+
+Endpoints: `POST /forecast`, `POST /forecast/narrative`, `POST /actuals`, `GET /monitoring/accuracy`,
+`GET /series`, `GET /healthz`, `GET /readyz`, `GET /metrics` (Prometheus). Settings use the `DFF_`
+prefix (`.env.example`).
+
+## Configuration
+
+Settings are read from environment variables or a `.env` file (start from [`.env.example`](.env.example)).
+
+<details>
+<summary>All 18 settings with their defaults</summary>
+
+From [`dff/config.py`](dff/config.py):
+
+| Environment variable | Default |
+|---|---|
+| `DFF_ENV` | `dev` |
+| `DFF_SERVICE_NAME` | `demand-forecasting-foundation-models` |
+| `DFF_WORK_DIR` | `.dff` |
+| `DFF_SEED` | `7` |
+| `DFF_SERVE_MODEL` | `lightgbm` |
+| `DFF_SERVE_VERSION` | `latest` |
+| `DFF_DEFAULT_QUANTILES` | `(0.1, 0.5, 0.9)` |
+| `DFF_MAX_HORIZON` | `56` |
+| `DFF_CHRONOS_MODEL_ID` | `amazon/chronos-bolt-tiny` |
+| `DFF_CHRONOS_DEVICE` | `cpu` |
+| `DFF_HOLDING_COST_RATE` | `0.05` |
+| `DFF_STOCKOUT_COST_RATE` | `0.15` |
+| `DFF_MONITOR_WINDOW_DAYS` | `14` |
+| `DFF_MONITOR_TOLERANCE` | `0.25` |
+| `DFF_LLM_PROVIDER` | `fake` |
+| `DFF_LLM_MODEL` | `claude-opus-5-5` |
+| `DFF_LLM_EFFORT` | `low` |
+| `DFF_LLM_MAX_TOKENS` | `2000` |
+
+</details>
 
 ## Results (actual runs)
 
@@ -132,57 +362,6 @@ of demand 8 weeks before the end. Checked weekly (recent 14 days vs the first 14
 Diwali ramp was under-forecast) and in the week ending 2025-11-18, the second week after the break
 (WAPE 0.462, bias +0.232), then cleared as the lag features caught up with the new level.
 
-## Quickstart
-
-```bash
-python -m venv .venv && source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -e ".[dev]"
-# optional foundation model (CPU wheels):
-pip install torch --index-url https://download.pytorch.org/whl/cpu && pip install -e ".[fm]"
-
-dff generate                                  # seeded synthetic panel -> .dff/data/panel.parquet
-dff gate                                      # the CI quality gate (seconds)
-dff backtest --models seasonal_naive ets lightgbm chronos_bolt --origins 3
-dff download-public && dff backtest --dataset public --models seasonal_naive ets lightgbm chronos_bolt
-dff reconcile                                 # hierarchy: base vs bottom-up vs MinT-WLS
-dff train                                     # LightGBM on the full panel -> .dff/artifacts/lightgbm/v0001
-dff forecast --horizon 28 --out .dff/forecasts/batch.csv   # batch forecasts for every SKU
-dff narrative S0/electronics/SKU00            # plain-English drivers (template writer)
-dff monitor-demo                              # accuracy monitor replayed over a structural break
-dff serve                                     # http://127.0.0.1:8000/docs
-```
-
-```bash
-curl -s localhost:8000/forecast -H 'content-type: application/json' -d '{
-  "series_id": "S0/electronics/SKU00", "horizon": 14, "quantiles": [0.1, 0.5, 0.9],
-  "plan": [{"ds": "2025-12-31", "promo": 1, "discount": 0.2}]}'
-```
-
-Endpoints: `POST /forecast`, `POST /forecast/narrative`, `POST /actuals`, `GET /monitoring/accuracy`,
-`GET /series`, `GET /healthz`, `GET /readyz`, `GET /metrics` (Prometheus). Settings use the `DFF_`
-prefix (`.env.example`).
-
-## Design decisions
-
-- **Global LightGBM, direct multi-horizon** ([ADR 0001](docs/adr/0001-global-vs-local-models.md)).
-  One model across all SKUs; each row is an (origin, step) pair with the step `h` as a feature.
-  Direct rather than recursive: no error compounding, every step reads the promo/price plan at its
-  own date, and quantiles come straight out of quantile objectives. `log1p` target makes the model
-  scale-free, and because quantiles are equivariant under monotone transforms, `expm1` maps them back
-  exactly. Stockout days are removed from the labels (censored demand).
-- **Zero-shot foundation model as a benchmark** ([ADR 0002](docs/adr/0002-zero-shot-foundation-model.md)).
-  Chronos-Bolt tiny runs on CPU in seconds with no training, but it is univariate: no promo, price or
-  festival information. It is evaluated on equal terms and not served.
-- **Rolling-origin backtesting with leak guards** ([ADR 0003](docs/adr/0003-backtesting-design.md)).
-  Refit per origin on `ds <= cutoff`; the future frame carries only planned covariates; asserted per
-  fold and tested by scrambling all future targets.
-- **Probabilistic forecasts drive inventory** ([ADR 0004](docs/adr/0004-probabilistic-forecasts-and-inventory.md)).
-  Stock the critical-ratio quantile, score with weighted quantile loss and coverage, and report cost.
-- **Simple reconciliation, realised-error monitoring** ([ADR 0005](docs/adr/0005-hierarchy-and-monitoring.md)).
-- Hexagonal layout: ports in `dff/ports.py`, adapters in `dff/models`, `dff/registry`, `dff/llm`, one
-  composition root in `dff/container.py`; pydantic-settings, structlog, Prometheus. See
-  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/INTERVIEW_GUIDE.md](docs/INTERVIEW_GUIDE.md).
-
 ## Forecast narrative (optional Claude)
 
 `POST /forecast/narrative` extracts drivers in code (change vs run-rate, promo days and estimated
@@ -234,6 +413,18 @@ starts ready), `docker-compose.yml` (API + Prometheus) and `deploy/k8s/forecast-
 - Promo and price plans are treated as known in advance (true for planned promotions).
 - **Not run:** live Claude API calls, GPU, Docker builds (the Docker daemon was off), the GitHub
   Actions workflows and the dev container build.
+
+## Glossary
+
+| Word | Meaning |
+|---|---|
+| **Horizon** | How many days ahead you forecast |
+| **Backtest** | Testing a forecast on past data |
+| **Leakage** | When a test accidentally shows the model the future |
+| **Zero-shot** | Using a ready-made model without training it on your data |
+| **Quantile** | A value that sales stay under a given share of the time |
+| **WAPE** | Total error as a share of total sales |
+| **Seasonal-naive** | Predicting the same as one season ago |
 
 ## License
 
